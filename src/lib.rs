@@ -549,6 +549,22 @@ impl WebViewHandleExtWindows for WebViewHandle {
   }
 }
 
+#[cfg(windows)]
+impl WebViewHandle {
+  /// Wraps an existing `ICoreWebView2`, e.g. for [`NewWindowResponse::Create`].
+  pub fn from_core_webview2(webview: ICoreWebView2) -> Self {
+    Self(webview)
+  }
+}
+
+#[cfg(target_os = "macos")]
+impl WebViewHandle {
+  /// Wraps an existing `WKWebView`, e.g. for [`NewWindowResponse::Create`].
+  pub fn from_wk_webview(webview: Retained<objc2_web_kit::WKWebView>) -> Self {
+    Self(webview)
+  }
+}
+
 /// Additional methods on [`WebViewHandle`] specific to macOS.
 #[cfg(target_os = "macos")]
 pub trait WebViewHandleExtDarwin {
