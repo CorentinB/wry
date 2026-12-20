@@ -991,7 +991,6 @@ impl InnerWebView {
   where
     W: IsA<gtk::Widget>,
   {
-    let mut is_in_fixed_parent = false;
 
     if let Some(box_) = container.dynamic_cast_ref::<gtk::Box>() {
       webview.set_hexpand(true);
@@ -1024,7 +1023,6 @@ impl InnerWebView {
 
       webview.set_size_request(width, height);
       fixed.put(webview, x as f64, y as f64);
-      is_in_fixed_parent = true;
     }
   }
 
@@ -1041,6 +1039,9 @@ impl InnerWebView {
       #[cfg(feature = "tracing")]
       let _span = tracing::info_span!(parent: None, "wry::ipc::handle").entered();
 
+      let Some(webview) = webview.upgrade() else {
+        return;
+      };
       // `webview.uri()` can be `None`, and `load_html`'s `file://` base with
       // an empty authority isn't a valid `http::Uri`. This runs in a GObject
       // trampoline that can't unwind, so fall back instead of unwrapping.
@@ -1403,15 +1404,9 @@ impl InnerWebView {
       return Ok(());
     }
 
-    if self.is_in_fixed_parent {
-      if let Some(fixed) = self
-        .webview
-        .parent()
-        .and_then(|p| p.downcast::<gtk::Fixed>().ok())
-      {
-        fixed.move_(&self.webview, x as f64, y as f64);
-        self.webview.set_size_request(width, height);
-      }
+    if let Some(fixed) = self.fixed_parent() {
+      fixed.move_(&self.webview, x as f64, y as f64);
+      self.webview.set_size_request(width, height);
     }
 
     Ok(())
