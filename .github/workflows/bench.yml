@@ -29,14 +29,14 @@ jobs:
       matrix:
         rust: [nightly]
         platform:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, runner: 'xvfb-run --auto-servernum ', disable_dmabuf: '1' }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, runner: '', disable_dmabuf: '' }
-          - { target: aarch64-apple-darwin, os: macos-latest, runner: '', disable_dmabuf: '' }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, runner: 'xvfb-run --auto-servernum ' }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, runner: '' }
+          - { target: aarch64-apple-darwin, os: macos-latest, runner: '' }
 
     runs-on: ${{ matrix.platform.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: install Rust ${{ matrix.rust }}
         uses: dtolnay/rust-toolchain@master
@@ -45,18 +45,17 @@ jobs:
           components: rust-src
           targets: ${{ matrix.platform.target }}
 
-      - name: install webkitgtk6 and xvfb (ubuntu only)
+      - name: install webkit2gtk and xvfb (ubuntu only)
         if: contains(matrix.platform.target, 'gnu')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkitgtk-6.0-dev \
-            libgtk-4-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             xvfb \
             at-spi2-core
 
       - name: Setup python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
@@ -83,13 +82,11 @@ jobs:
         run: cargo +nightly build --release -Z build-std=std,panic_abort -Z build-std-features= --target ${{ matrix.platform.target }} --manifest-path bench/tests/Cargo.toml
 
       - name: run benchmarks
-        env:
-          WEBKIT_DISABLE_DMABUF_RENDERER: ${{ matrix.platform.disable_dmabuf }}
         run: ${{ matrix.platform.runner }}cargo run --manifest-path ./bench/Cargo.toml --bin run_benchmark
 
       - name: clone benchmarks_results
         if: github.repository == 'tauri-apps/wry' && github.ref == 'refs/heads/dev'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           token: ${{ secrets.ORG_TAURI_BOT_PAT }}
           path: gh-pages
@@ -97,15 +94,24 @@ jobs:
 
       - name: push new benchmarks
         if: github.repository == 'tauri-apps/wry' && github.ref == 'refs/heads/dev'
+        shell: bash
         run: |
           cargo run --manifest-path ./bench/Cargo.toml --bin build_benchmark_jsons
+
           cd gh-pages
-          git pull
+
           git config user.name "tauri-bot"
           git config user.email "tauri-bot@tauri.app"
+          git config pull.rebase merges
+
           git add .
           git commit --message "Update WRY benchmarks"
-          git push origin gh-pages
+
+          # Retry 3 times in case we're colliding with other CI runs
+          for _ in {1..3}; do
+            git pull || exit $?
+            git push origin gh-pages && break
+          done
 
       - name: Print worker info
         # TODO: How to print this info on macOS and Windows

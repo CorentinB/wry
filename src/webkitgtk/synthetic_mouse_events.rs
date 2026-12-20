@@ -128,7 +128,7 @@ fn create_js_mouse_event(
   }
   format!(
     r#"(() => {{
-        const el = document.elementFromPoint({x},{y});
+        const el = document.elementFromPoint({x},{y}) ?? document.documentElement;
         const ev = new MouseEvent('{event_name}', {{
           view: window,
           button: {js_button},

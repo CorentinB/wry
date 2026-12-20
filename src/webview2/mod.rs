@@ -7,17 +7,13 @@ mod util;
 
 use std::{
   borrow::Cow,
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::HashSet,
   fmt::Write,
   fs,
   path::PathBuf,
   rc::Rc,
-  sync::{
-    Arc, LazyLock,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-  },
+  sync::{LazyLock, mpsc},
 };
 
 use dpi::{PhysicalPosition, PhysicalSize};
@@ -29,7 +25,7 @@ use windows::{
     Foundation::*,
     Globalization::*,
     Graphics::Gdi::*,
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
+    System::Com::*,
     UI::{Input::KeyboardAndMouse::SetFocus, Shell::*, WindowsAndMessaging::*},
   },
   core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, s, w},
@@ -40,7 +36,7 @@ use super::Theme;
 use crate::{
   Error, MemoryUsageLevel, NewWindowFeatures, NewWindowOpener, NewWindowResponse, PageLoadEvent,
   PermissionKind, PermissionResponse, RGBA, Rect, RequestAsyncResponder, Result, WebViewAttributes,
-  WebViewHandle, custom_protocol_workaround, proxy::ProxyConfig,
+  custom_protocol_workaround, proxy::ProxyConfig,
 };
 
 type EventRegistrationToken = i64;
@@ -71,21 +67,25 @@ pub(crate) struct InnerWebView {
   pub controller: ICoreWebView2Controller,
   pub webview: ICoreWebView2,
   pub env: ICoreWebView2Environment,
-  // Store FileDropController in here to make sure it gets dropped when
-  // the webview gets dropped, otherwise we'll have a memory leak
-  #[allow(dead_code)]
-  drag_drop_controller: Option<DragDropController>,
-  #[cfg(any(debug_assertions, feature = "devtools"))]
-  is_inspector_open: Arc<AtomicBool>,
+  // Shared with the subclass of the container window, which drops the controller on
+  // `WM_DESTROY`: the container can be destroyed before the webview is dropped (by destroying
+  // its parent window), and the drop targets must be revoked before that.
+  drag_drop_controller: Option<Rc<Cell<Option<DragDropController>>>>,
 }
 
 impl Drop for InnerWebView {
   fn drop(&mut self) {
+    // Revoke the drop targets while the windows they are registered on still exist.
+    if let Some(drag_drop_controller) = &self.drag_drop_controller {
+      let drag_drop_controller = drag_drop_controller.take();
+      drop(drag_drop_controller);
+    }
     let _ = unsafe { self.controller.Close() };
     if self.is_child {
       let _ = unsafe { DestroyWindow(self.hwnd) };
+    } else {
+      unsafe { Self::dettach_parent_subclass(*self.parent.borrow()) }
     }
-    unsafe { Self::dettach_parent_subclass(*self.parent.borrow()) }
   }
 }
 
@@ -172,7 +172,11 @@ impl InnerWebView {
           .cast::<ICoreWebView2Controller4>()
           .and_then(|c| c.SetAllowExternalDrop(false));
       }
-      DragDropController::new(hwnd, handler)
+      let drag_drop_controller = Rc::new(Cell::new(Some(DragDropController::new(hwnd, handler))));
+      unsafe {
+        Self::attach_main_thread_dispatcher(hwnd, Rc::into_raw(drag_drop_controller.clone()) as _);
+      }
+      drag_drop_controller
     });
 
     let w = Self {
@@ -184,8 +188,6 @@ impl InnerWebView {
       webview,
       env,
       drag_drop_controller,
-      #[cfg(any(debug_assertions, feature = "devtools"))]
-      is_inspector_open: Arc::new(AtomicBool::new(false)),
     };
 
     if is_child {
@@ -226,13 +228,15 @@ impl InnerWebView {
 
     let class_name = w!("WRY_WEBVIEW");
 
+    let hinstance = util::get_instance_handle();
+
     let class = WNDCLASSEXW {
       cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
       style: CS_HREDRAW | CS_VREDRAW,
       lpfnWndProc: Some(default_window_proc),
       cbClsExtra: 0,
       cbWndExtra: 0,
-      hInstance: unsafe { HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap_or_default().0) },
+      hInstance: hinstance,
       hIcon: HICON::default(),
       hCursor: HCURSOR::default(),
       hbrBackground: HBRUSH::default(),
@@ -241,7 +245,30 @@ impl InnerWebView {
       hIconSm: HICON::default(),
     };
 
-    unsafe { RegisterClassExW(&class) };
+    // This fails when the class is registered under this module already: by
+    // an earlier WebView, or by a module that was loaded at this address
+    // before and is gone, since a DLL's classes outlive its unload. The
+    // second names a procedure that is not ours, so replace it.
+    if unsafe { RegisterClassExW(&class) } == 0 {
+      let mut registered = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        ..Default::default()
+      };
+      let stale = unsafe { GetClassInfoExW(Some(hinstance), class_name, &mut registered) }.is_ok()
+        && registered
+          .lpfnWndProc
+          .map(|procedure| procedure as *const ())
+          != Some(default_window_proc as *const ());
+      if stale {
+        // A class that still has a window is in use cannot be unregistered,
+        // and the window is created on it as before.
+        unsafe {
+          if UnregisterClassW(class_name, Some(hinstance)).is_ok() {
+            RegisterClassExW(&class);
+          }
+        }
+      }
+    }
 
     let mut window_styles = WS_CHILD | WS_CLIPCHILDREN;
     if attributes.visible {
@@ -281,7 +308,7 @@ impl InnerWebView {
         height,
         Some(parent),
         None,
-        GetModuleHandleW(PCWSTR::null()).map(Into::into).ok(),
+        Some(hinstance),
         None,
       )?
     };
@@ -832,7 +859,7 @@ impl InnerWebView {
                   position,
                   size,
                   opener: NewWindowOpener {
-                    webview: WebViewHandle(webview.clone()),
+                    webview: webview.clone(),
                     environment: env_.clone(),
                   },
                 }
@@ -841,7 +868,7 @@ impl InnerWebView {
                 position: None,
                 size: None,
                 opener: NewWindowOpener {
-                  webview: WebViewHandle(webview.clone()),
+                  webview: webview.clone(),
                   environment: env_.clone(),
                 },
               });
@@ -858,7 +885,7 @@ impl InnerWebView {
               }
               NewWindowResponse::Create { webview } => {
                 let _ = args.SetHandled(true);
-                let _ = args.SetNewWindow(&webview.0);
+                let _ = args.SetNewWindow(&webview);
                 let _ = deferral.Complete();
               }
               NewWindowResponse::Deny => {
@@ -874,7 +901,7 @@ impl InnerWebView {
         })),
         token,
       )?;
-      Self::attach_main_thread_dispatcher(hwnd);
+      Self::attach_main_thread_dispatcher(hwnd, 0);
 
       // Download handler
       if attributes.download_started_handler.is_some()
@@ -1135,7 +1162,7 @@ impl InnerWebView {
       token,
     )?;
 
-      Self::attach_main_thread_dispatcher(hwnd);
+      Self::attach_main_thread_dispatcher(hwnd, 0);
 
       Ok(())
     }
@@ -1294,7 +1321,7 @@ impl InnerWebView {
     wparam: WPARAM,
     lparam: LPARAM,
     _uidsubclass: usize,
-    _dwrefdata: usize,
+    dwrefdata: usize,
   ) -> LRESULT {
     unsafe {
       if msg == *EXEC_MSG_ID {
@@ -1304,17 +1331,32 @@ impl InnerWebView {
         return LRESULT(0);
       }
 
+      if msg == WM_DESTROY && dwrefdata != 0 {
+        // Drop the drag drop controller to revoke its drop targets: the descendants of the
+        // container they are registered on still exist at this point.
+        Self::attach_main_thread_dispatcher(hwnd, 0);
+        let drag_drop_controller =
+          Rc::from_raw(dwrefdata as *const Cell<Option<DragDropController>>);
+        let drag_drop_controller = drag_drop_controller.take();
+        drop(drag_drop_controller);
+      }
+
       DefSubclassProc(hwnd, msg, wparam, lparam)
     }
   }
 
-  unsafe fn attach_main_thread_dispatcher(hwnd: HWND) {
+  /// Subclasses the container `hwnd`, or updates the reference data of the subclass if it is
+  /// already attached.
+  ///
+  /// `drag_drop_controller` is either `0` or a `Rc<Cell<Option<DragDropController>>>` turned
+  /// into a raw pointer, which the subclass releases on `WM_DESTROY`.
+  unsafe fn attach_main_thread_dispatcher(hwnd: HWND, drag_drop_controller: usize) {
     unsafe {
       let _ = SetWindowSubclass(
         hwnd,
         Some(Self::main_thread_dispatcher_proc),
         MAIN_THREAD_DISPATCHER_SUBCLASS_ID as _,
-        0,
+        drag_drop_controller,
       );
     }
   }
@@ -1366,7 +1408,7 @@ impl InnerWebView {
           }
         }
 
-        WM_SETFOCUS | WM_ENTERSIZEMOVE => {
+        WM_SETFOCUS => {
           let controller = dwrefdata as *mut ICoreWebView2Controller;
           let _ = (*controller).MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
@@ -1875,28 +1917,16 @@ impl InnerWebView {
 
     unsafe {
       SetParent(self.hwnd, Some(parent))?;
+      let previous_parent = self.parent.replace(parent);
 
       if !self.is_child {
-        Self::dettach_parent_subclass(*self.parent.borrow());
+        Self::dettach_parent_subclass(previous_parent);
         Self::attach_parent_subclass(parent, &self.controller);
-
-        *self.parent.borrow_mut() = parent;
-
-        let parent_bounds = Self::parent_bounds(parent)?;
-
-        self.set_bounds_inner(parent_bounds, (0, 0).into())?;
+        self.resize_to_parent()?;
       }
     }
 
     Ok(())
-  }
-
-  pub fn reparent_window(&self, window: &impl HasWindowHandle) -> Result<()> {
-    let hwnd = match window.window_handle()?.as_raw() {
-      RawWindowHandle::Win32(w) => w.hwnd.get() as isize,
-      _ => return Err(crate::Error::UnsupportedWindowHandle),
-    };
-    self.reparent(hwnd)
   }
 
   pub fn print(&self) -> Result<()> {
@@ -1942,39 +1972,14 @@ impl InnerWebView {
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn open_devtools(&self) {
     let _ = unsafe { self.webview.OpenDevToolsWindow() };
-    self.is_inspector_open.store(true, Ordering::Relaxed);
   }
 
   #[cfg(any(debug_assertions, feature = "devtools"))]
-  pub fn close_devtools(&self) {
-    // WebView2 has no CloseDevToolsWindow() API. Enumerate top-level windows
-    // belonging to the browser process and close any Chromium widget windows
-    // (the class used for the DevTools popup).
-    unsafe extern "system" fn close_devtools_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-      let target_pid = lparam.0 as u32;
-      let mut window_pid: u32 = 0;
-      GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
-      if window_pid == target_pid && IsWindowVisible(hwnd).as_bool() {
-        let mut class_name = [0u16; 256];
-        let len = GetClassNameW(hwnd, &mut class_name);
-        if len > 0 && String::from_utf16_lossy(&class_name[..len as usize]) == "Chrome_WidgetWin_1"
-        {
-          let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-      }
-      BOOL(1) // continue enumeration
-    }
-
-    let mut browser_pid: u32 = 0;
-    if unsafe { self.webview.BrowserProcessId(&mut browser_pid) }.is_ok() {
-      let _ = unsafe { EnumWindows(Some(close_devtools_window), LPARAM(browser_pid as isize)) };
-    }
-    self.is_inspector_open.store(false, Ordering::Relaxed);
-  }
+  pub fn close_devtools(&self) {}
 
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn is_devtools_open(&self) -> bool {
-    self.is_inspector_open.load(Ordering::Relaxed)
+    false
   }
 }
 

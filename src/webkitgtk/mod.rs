@@ -119,7 +119,6 @@ pub(crate) struct InnerWebView {
   #[cfg(any(debug_assertions, feature = "devtools"))]
   is_inspector_open: Arc<AtomicBool>,
   pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
-  is_in_fixed_parent: bool,
 
   #[cfg(feature = "x11")]
   x11: Option<X11Data>,
@@ -601,7 +600,7 @@ impl InnerWebView {
 
     web_context.register_automation(webview.clone());
 
-    let is_in_fixed_parent = Self::add_to_container(&webview, container, &attributes);
+    Self::add_to_container(&webview, container, &attributes);
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let is_inspector_open = Self::attach_inspector_handlers(&webview);
@@ -617,7 +616,6 @@ impl InnerWebView {
       webview,
       pending_scripts: Arc::new(Mutex::new(Some(Vec::new()))),
 
-      is_in_fixed_parent,
       #[cfg(feature = "x11")]
       x11: None,
       #[cfg(feature = "wayland")]
@@ -989,7 +987,7 @@ impl InnerWebView {
     }
   }
 
-  fn add_to_container<W>(webview: &WebView, container: &W, attributes: &WebViewAttributes) -> bool
+  fn add_to_container<W>(webview: &WebView, container: &W, attributes: &WebViewAttributes)
   where
     W: IsA<gtk::Widget>,
   {
@@ -1028,8 +1026,6 @@ impl InnerWebView {
       fixed.put(webview, x as f64, y as f64);
       is_in_fixed_parent = true;
     }
-
-    is_in_fixed_parent
   }
 
   fn attach_ipc_handler(webview: WebView, ipc_handler: Box<dyn Fn(Request<String>)>) {
@@ -1038,6 +1034,8 @@ impl InnerWebView {
       .user_content_manager()
       .expect("WebView does not have UserContentManager");
 
+    // The manager belongs to the view: a strong view here would keep both alive forever.
+    let webview = webview.downgrade();
     // Connect before registering as recommended by the docs
     manager.connect_script_message_received(None, move |_m, js| {
       #[cfg(feature = "tracing")]
@@ -1349,6 +1347,13 @@ impl InnerWebView {
     bounds.size = size.into();
 
     Ok(bounds)
+  }
+
+  fn fixed_parent(&self) -> Option<gtk::Fixed> {
+    self
+      .webview
+      .parent()
+      .and_then(|p| p.downcast::<gtk::Fixed>().ok())
   }
 
   pub fn set_bounds(&self, bounds: Rect) -> Result<()> {
